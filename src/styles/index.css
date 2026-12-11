@@ -1,0 +1,12 @@
+/* Global font + page reset. Loaded once from main.jsx.
+   Inter is a clean, modern UI typeface made for screens: very readable at
+   small sizes on phones and tablets, and (unlike many "friendly" fonts) it has
+   a proper rupee sign (₹), which this app shows in the Budget pages. */
+/* The app font (Plus Jakarta Sans, see --font in App.css) is loaded from index.html
+   with a non-blocking <link>. Inter is no longer downloaded because no CSS used it. */
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}

@@ -1,0 +1,186 @@
+rules_version = '2';
+
+// College Day Companion
+//
+// STUDENT data:  users/{uid}/...           only that signed-in user (unchanged).
+// ROLES:         admins/{email}            created by hand in the Firebase Console.
+//                authorizedTeachers/{email} managed by the two admins in the app.
+// TEACHER data:  teacherData/{uid}/appData/...  only that teacher (never admins).
+// TEACHER info:  teacherProfiles/{uid}     name / photo / last sign-in, read by admins.
+//
+// Everything not listed here is denied. Role checks use the VERIFIED Google
+// email from the sign-in token, lower-cased, so they cannot be faked from the app.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // ---------------------------------------------------------------- roles --
+    function hasVerifiedEmail() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // Admin = a document admins/{my email} exists (only creatable in the console).
+    function isAdmin() {
+      return hasVerifiedEmail()
+        && exists(/databases/$(database)/documents/admins/$(myEmail()));
+    }
+
+    // Authorized teacher = a document authorizedTeachers/{my email} exists.
+    function isAuthorizedTeacher() {
+      return hasVerifiedEmail()
+        && exists(/databases/$(database)/documents/authorizedTeachers/$(myEmail()));
+    }
+
+    // Admins get Teacher access automatically.
+    function canUseTeacher() {
+      return isAdmin() || isAuthorizedTeacher();
+    }
+
+    // ------------------------------------------------------- student (as before)
+    match /users/{uid} {
+
+      // Subjects, tasks, carry, timetable, budget, meta (small list documents).
+      match /appData/{docId} {
+        allow read, write: if isOwner(uid);
+      }
+
+      // User-created reminders. `fireAt` / `notified` / `notifiedAt` are used by
+      // the Cloud Function that sends push notifications (Admin SDK bypasses
+      // these rules, so it can always update them).
+      match /reminders/{reminderId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 100
+          && request.resource.data.dateTime is string;
+      }
+
+      // Expense history: one document per transaction.
+      match /expenses/{expenseId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.amount is number
+          && request.resource.data.amount > 0
+          && request.resource.data.date is string
+          && (!('description' in request.resource.data)
+              || (request.resource.data.description is string
+                  && request.resource.data.description.size() <= 80));
+      }
+
+      // One document per browser/device that enabled push notifications.
+      // Document id = the FCM registration token.
+      match /devices/{deviceId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.token is string
+          && request.resource.data.token == deviceId;
+      }
+    }
+
+    // ------------------------------------------------------------------ admins
+    // A person may only look up their OWN admin document. Nobody can write here
+    // from the app: add or remove admins in the Firebase Console.
+    match /admins/{email} {
+      allow get: if hasVerifiedEmail() && email == myEmail();
+    }
+
+    // ------------------------------------------------------ authorized teachers
+    match /authorizedTeachers/{email} {
+      // A person can read only their own document; admins can read and list all.
+      allow get: if hasVerifiedEmail() && (email == myEmail() || isAdmin());
+      allow list: if isAdmin();
+
+      // Only admins add a teacher. The document id is the lower-case Gmail
+      // address (letters, digits, dot, dash, underscore only - "+tags" can never
+      // match a real Google sign-in, so they are refused).
+      allow create: if isAdmin()
+        && email.matches('^[a-z0-9._-]+@[a-z0-9-]+(\\.[a-z0-9-]+)+$')
+        && request.resource.data.keys().hasOnly(['email', 'name', 'addedAt', 'addedBy'])
+        && request.resource.data.email == email
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 60
+        && request.resource.data.addedAt == request.time
+        && request.resource.data.addedBy == myEmail();
+
+      // Admins may only change the optional label.
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 60;
+
+      // Removing the document removes Teacher access immediately.
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------- teacher profiles
+    // Account info the admin dashboard shows (name, photo, last sign-in).
+    match /teacherProfiles/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+
+      allow create, update: if isOwner(uid)
+        && canUseTeacher()
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'googleName', 'photoURL', 'lastSignIn'])
+        && request.resource.data.keys().hasAll(['uid', 'email', 'lastSignIn'])
+        && request.resource.data.uid == uid
+        && request.resource.data.email == myEmail()
+        && (!('googleName' in request.resource.data)
+            || (request.resource.data.googleName is string
+                && request.resource.data.googleName.size() <= 120))
+        && (!('photoURL' in request.resource.data)
+            || (request.resource.data.photoURL is string
+                && request.resource.data.photoURL.size() <= 600))
+        && request.resource.data.lastSignIn == request.time;
+    }
+
+    // ------------------------------------------------------------ teacher data
+    // Private to ONE teacher. Admins have no access to other people's data.
+    // There is deliberately no collection called "reminders" here, so the
+    // Student push-notification function never sees Teacher reminders.
+    match /teacherData/{uid}/appData/{docId} {
+      allow read: if isOwner(uid) && canUseTeacher();
+
+      allow delete: if isOwner(uid) && canUseTeacher();
+
+      allow create, update: if isOwner(uid)
+        && canUseTeacher()
+        && validTeacherDoc(docId, request.resource.data);
+    }
+
+    function validTeacherDoc(docId, data) {
+      return
+        // Lists of items: subjects, timetable, tasks, carry, prepItems, events,
+        // expenses and reminderList.
+        (docId in ['subjects', 'timetable', 'tasks', 'carry', 'prepItems',
+                   'events', 'expenses', 'reminderList']
+          && data.keys().hasOnly(['items', 'updatedAt'])
+          && data.items is list
+          && data.items.size() <= 1000)
+        // Monthly budget limit.
+        || (docId == 'budget'
+          && data.keys().hasOnly(['limit', 'updatedAt'])
+          && data.limit is number
+          && data.limit >= 0)
+        // "Taught" / "prepared" ticks.
+        || (docId == 'progress'
+          && data.keys().hasOnly(['taught', 'prepared', 'updatedAt'])
+          && data.taught is map
+          && data.prepared is map)
+        // The teacher's own display name.
+        || (docId == 'profile'
+          && data.keys().hasOnly(['displayName', 'updatedAt'])
+          && data.displayName is string
+          && data.displayName.size() <= 40);
+    }
+  }
+}
